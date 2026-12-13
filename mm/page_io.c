@@ -525,10 +525,43 @@ static void swap_readpage_bdev_async(struct folio *folio,
 	submit_bio(bio);
 }
 
-void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
+#ifdef CONFIG_MEMCOMP
+static void swap_readpage_common(struct page *page, bool synchronous,
+		struct swap_iocb **plug)
 {
 	struct folio *folio = page_folio(page);
 	struct swap_info_struct *sis = page_swap_info(page);
+
+	if (zswap_load(folio)) {
+		folio_mark_uptodate(folio);
+		folio_unlock(folio);
+	} else if (data_race(sis->flags & SWP_FS_OPS)) {
+		swap_readpage_fs(page, plug);
+	} else if (synchronous || (sis->flags & SWP_SYNCHRONOUS_IO)) {
+		swap_readpage_bdev_sync(folio, sis);
+	} else {
+		swap_readpage_bdev_async(folio, sis);
+	}
+}
+
+/* The outer memcomp user-folio read accounts for this transport operation. */
+void swap_read_folio_memcomp(struct folio *folio, struct swap_iocb **plug)
+{
+	struct swap_info_struct *sis = swp_swap_info(folio->swap);
+	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
+
+	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
+	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+	VM_BUG_ON_FOLIO(folio_test_uptodate(folio), folio);
+
+	swap_readpage_common(&folio->page, synchronous, plug);
+}
+#endif
+
+void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
+{
+	struct folio *folio = page_folio(page);
+	struct swap_info_struct *sis __maybe_unused = page_swap_info(page);
 	bool workingset = folio_test_workingset(folio);
 	unsigned long pflags;
 	bool in_thrashing;
@@ -550,6 +583,9 @@ void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
 	}
 	delayacct_swapin_start();
 
+#ifdef CONFIG_MEMCOMP
+	swap_readpage_common(page, synchronous, plug);
+#else
 	if (zswap_load(folio)) {
 		folio_mark_uptodate(folio);
 		folio_unlock(folio);
@@ -560,6 +596,7 @@ void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
 	} else {
 		swap_readpage_bdev_async(folio, sis);
 	}
+#endif
 
 	if (workingset) {
 		delayacct_thrashing_end(&in_thrashing);
