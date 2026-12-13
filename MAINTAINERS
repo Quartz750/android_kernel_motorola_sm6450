@@ -13775,6 +13775,7 @@ S:	Experimental
 F:	include/linux/memcomp.h
 F:	mm/memcomp.c
 F:	mm/memcomp/
+F:	tools/testing/selftests/mm/memcomp.c
 
 MEMORY CONTROLLER DRIVERS
 M:	Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
