@@ -321,6 +321,8 @@ struct memcomp_async_req {
 	void *buf;
 	/* The folio whose page this is, at its offset from its first. */
 	struct folio *folio;
+	/* Byte offset of the page within @folio, for software compression. */
+	unsigned int offset;
 	unsigned int len;
 	int ret;
 	/* Set only by memcomp's full software scan, never by a codec error. */
@@ -333,9 +335,15 @@ struct memcomp_async {
 	/* Requests not yet done, plus one until the batch is waited for. */
 	atomic_t pending;
 	struct completion done;
+	/* A software backend compresses the requests on its own worker. */
+	struct work_struct work;
+	struct crypto_comp *tfm;
+	/* Requests @work has compressed, from the first. */
+	unsigned int work_idx;
 	unsigned int id;
 	/* Requests taken, from the first. */
 	unsigned int nr;
+	bool soft;
 	struct memcomp_async_req reqs[MEMCOMP_ASYNC_PAGES];
 };
 
@@ -4854,25 +4862,48 @@ bool memcomp_store_after_unmap(struct folio *folio,
 
 /*
  * Asynchronous compression.  A batch lets a reclaimer compress its run of
- * folios at once on a compressor that works on its own - a hardware engine,
- * which otherwise has a CPU spin through every page - and sleep through all
- * of them at once.  A shared pool of batches serves foreground reclaim.
- * A run that finds none free is compressed synchronously in the store,
- * as it would be without them.  A foreground reclaimer may have two, one with
- * the compressor while it fills the other, but takes its second only while
- * that leaves another free; see memcomp_async_get_spare().
+ * folios at once: on a hardware engine that works on its own, or, when the
+ * algorithm has no async form, on memcomp's own software workers.  Either
+ * way the CPU that reclaims does not also compress every page.  A shared
+ * pool of batches serves foreground reclaim.  A run that finds none free is
+ * compressed synchronously in the store, as it would be without them.  A
+ * foreground reclaimer may have two, one with the compressor while it fills
+ * the other, but takes its second only while that leaves another free; see
+ * memcomp_async_get_spare().
  */
 struct memcomp_async_pool {
-	struct crypto_acomp *tfm; /* Release-published after all batches. */
+	struct crypto_acomp *tfm; /* Hardware engine, release-published. */
+	struct workqueue_struct *wq; /* Software compression, if there is none. */
 	spinlock_t lock; /* Protects the free-batch bitmap. */
 	unsigned long free;
 	unsigned int nr;
+	bool soft;
 	struct memcomp_async *batches[BITS_PER_LONG];
 };
 
 static struct memcomp_async_pool memcomp_async_pool = {
 	.lock = __SPIN_LOCK_UNLOCKED(memcomp_async_pool.lock),
 };
+
+/*
+ * Whether a pool has been published.  Either a hardware engine or the
+ * software workers back it, never both.
+ */
+static bool memcomp_async_pool_ready(void)
+{
+	/* Pairs with the release publication of a hardware pool. */
+	if (smp_load_acquire(&memcomp_async_pool.tfm))
+		return true;
+	/* Pairs with the release publication of a software pool. */
+	return smp_load_acquire(&memcomp_async_pool.soft);
+}
+
+/* Requests visible to a worker, including every field written before them. */
+static unsigned int memcomp_async_nr(struct memcomp_async *async)
+{
+	/* Pairs with the release store in memcomp_async_submit(). */
+	return smp_load_acquire(&async->nr);
+}
 
 /* Take a free foreground batch, leaving @keep for another reclaimer. */
 static struct memcomp_async *
@@ -4894,6 +4925,7 @@ memcomp_async_take(struct memcomp_async_pool *pool, unsigned int keep)
 	atomic_set(&async->pending, 1);
 	reinit_completion(&async->done);
 	async->nr = 0;
+	async->work_idx = 0;
 	return async;
 }
 
@@ -4903,6 +4935,9 @@ static void memcomp_async_give(struct memcomp_async_pool *pool,
 	/* Nothing may still be writing into a batch handed back. */
 	if (atomic_read(&async->pending))
 		memcomp_async_wait(async);
+	/* And nothing may still read it after the last request completed. */
+	if (async->soft)
+		cancel_work_sync(&async->work);
 	spin_lock(&pool->lock);
 	__set_bit(async->id, &pool->free);
 	spin_unlock(&pool->lock);
@@ -4912,8 +4947,7 @@ struct memcomp_async *memcomp_async_get(void)
 {
 	if (!memcomp_is_enabled())
 		return NULL;
-	/* Pairs with async_init's release publication of a late pool. */
-	if (!smp_load_acquire(&memcomp_async_pool.tfm))
+	if (!memcomp_async_pool_ready())
 		return NULL;
 	return memcomp_async_take(&memcomp_async_pool, 0);
 }
@@ -4927,8 +4961,7 @@ struct memcomp_async *memcomp_async_get_spare(void)
 {
 	if (!memcomp_is_enabled())
 		return NULL;
-	/* Pairs with async_init's release publication of a late pool. */
-	if (!smp_load_acquire(&memcomp_async_pool.tfm))
+	if (!memcomp_async_pool_ready())
 		return NULL;
 	return memcomp_async_take(&memcomp_async_pool, 1);
 }
@@ -4948,7 +4981,9 @@ static void memcomp_async_done(void *data, int err)
 	if (err == -EINPROGRESS)
 		return;
 
-	r->len = r->req->dlen;
+	/* Software compression already recorded its output length. */
+	if (r->req)
+		r->len = r->req->dlen;
 	r->ret = err;
 	if (atomic_dec_and_test(&async->pending))
 		complete(&async->done);
@@ -4971,6 +5006,7 @@ bool memcomp_async_submit(struct memcomp_async *async,
 			  struct folio *folio)
 {
 	unsigned int nr_pages = folio_nr_pages(folio);
+	unsigned int base;
 	u32 flags;
 	unsigned int i;
 
@@ -4981,19 +5017,24 @@ bool memcomp_async_submit(struct memcomp_async *async,
 	    folio_ref_count(folio) != 1 + nr_pages)
 		return false;
 
-	/* The batch bounds the number of outstanding requests. */
+	base = async->nr;
+	/*
+	 * The batch bounds the number of outstanding requests.  A software
+	 * backend only records them here; its worker compresses them.
+	 */
 	flags = CRYPTO_TFM_REQ_MAY_BACKLOG;
 	for (i = 0; i < nr_pages; i++) {
-		struct memcomp_async_req *r = &async->reqs[async->nr + i];
+		struct memcomp_async_req *r = &async->reqs[base + i];
 		unsigned long element;
 		bool same;
 		void *src;
 		int ret;
 
 		r->folio = folio;
+		r->offset = i * PAGE_SIZE;
 		r->same_filled = false;
 		/* The store keeps these as they are, without a payload. */
-		src = kmap_local_folio(folio, i * PAGE_SIZE);
+		src = kmap_local_folio(folio, r->offset);
 		same = page_same_filled(src, &element);
 		kunmap_local(src);
 		if (same) {
@@ -5004,6 +5045,10 @@ bool memcomp_async_submit(struct memcomp_async *async,
 			continue;
 		}
 
+		atomic_inc(&async->pending);
+		if (async->soft)
+			continue;
+
 		sg_init_table(&r->src, 1);
 		sg_set_page(&r->src, folio_page(folio, i), PAGE_SIZE, 0);
 		sg_init_one(&r->dst, r->buf, PAGE_SIZE);
@@ -5011,13 +5056,15 @@ bool memcomp_async_submit(struct memcomp_async *async,
 					 PAGE_SIZE);
 		acomp_request_set_callback(r->req, flags,
 					   memcomp_async_done, r);
-		atomic_inc(&async->pending);
 		ret = crypto_acomp_compress(r->req);
 		/* Anything else, and the request is done without a callback. */
 		if (ret != -EINPROGRESS && ret != -EBUSY)
 			memcomp_async_done(r, ret);
 	}
-	async->nr += nr_pages;
+	/* Publish every request before a software worker may look at them. */
+	smp_store_release(&async->nr, base + nr_pages);
+	if (async->soft)
+		queue_work(memcomp_async_pool.wq, &async->work);
 	return true;
 }
 
@@ -5075,15 +5122,53 @@ bool memcomp_store_after_unmap_async(struct folio *folio,
 	return __memcomp_store_after_unmap(folio, ctxp, precomp);
 }
 
+/*
+ * Compress what a software backend was handed, one page per request, in
+ * process context.  The folios stay locked and unmapped until the batch is
+ * waited for, so their pages still hold what the store will keep.
+ */
+static void memcomp_async_work(struct work_struct *work)
+{
+	struct memcomp_async *async = container_of(work, struct memcomp_async,
+						   work);
+	unsigned int i;
+
+	while ((i = async->work_idx) < memcomp_async_nr(async)) {
+		struct memcomp_async_req *r = &async->reqs[i];
+		unsigned int dlen;
+		void *src;
+		int ret;
+
+		/* The software scan already made this one, without a codec. */
+		async->work_idx = i + 1;
+		if (r->same_filled)
+			continue;
+
+		src = kmap_local_folio(r->folio, r->offset);
+		dlen = MEMCOMP_MAX_COMPRESSED_SIZE;
+		ret = crypto_comp_compress(async->tfm, src, PAGE_SIZE,
+					   r->buf, &dlen);
+		kunmap_local(src);
+		if (!ret)
+			r->len = dlen;
+		memcomp_async_done(r, ret);
+		cond_resched();
+	}
+}
+
 static void memcomp_async_free_batch(struct memcomp_async *async)
 {
 	unsigned int i;
 
+	if (async->soft)
+		cancel_work_sync(&async->work);
 	for (i = 0; i < MEMCOMP_ASYNC_PAGES; i++) {
 		if (async->reqs[i].req)
 			acomp_request_free(async->reqs[i].req);
 		kfree(async->reqs[i].buf);
 	}
+	if (async->tfm)
+		crypto_free_comp(async->tfm);
 	kfree(async);
 }
 
@@ -5092,22 +5177,18 @@ static void memcomp_async_free_batch(struct memcomp_async *async)
  * synchronous one stays what every other path uses.  Both are the same
  * algorithm by name, so they make the same payloads.
  */
-static void memcomp_async_init(struct memcomp_async_pool *pool,
-			       const char *compressor)
+static bool memcomp_async_init_hw(struct memcomp_async_pool *pool,
+				  const char *compressor)
 {
 	unsigned int nr = min_t(unsigned int, num_possible_cpus(),
-				    BITS_PER_LONG);
+				BITS_PER_LONG);
 	struct crypto_acomp *tfm;
 	unsigned int i, j;
-
-	lockdep_assert_held(&memcomp_select_lock);
-	if (pool->tfm)
-		return;
 
 	tfm = crypto_alloc_acomp(compressor, CRYPTO_ALG_ASYNC,
 				 CRYPTO_ALG_ASYNC | CRYPTO_NOLOAD);
 	if (IS_ERR(tfm))
-		return;
+		return false;
 
 	for (i = 0; i < nr; i++) {
 		struct memcomp_async *async;
@@ -5135,13 +5216,96 @@ static void memcomp_async_init(struct memcomp_async_pool *pool,
 	}
 	if (!i) {
 		crypto_free_acomp(tfm);
-		return;
+		return false;
 	}
 	pool->nr = i;
 	/* Late readers must see every request, buffer and free bit first. */
 	smp_store_release(&pool->tfm, tfm);
 	pr_info("async compression through %s, %u foreground batches\n",
 		crypto_tfm_alg_driver_name(crypto_acomp_tfm(tfm)), i);
+	return true;
+}
+
+/*
+ * No hardware engine compresses for us, so move the CPU work off the
+ * reclaimer into its own workers.  Each batch owns a codec context, so the
+ * workers never serialize on the synchronous store's contexts.
+ */
+static bool memcomp_async_init_soft(struct memcomp_async_pool *pool,
+				    const char *compressor)
+{
+	unsigned int nr = min_t(unsigned int, num_possible_cpus(),
+				BITS_PER_LONG);
+	struct workqueue_struct *wq;
+	unsigned int i, j;
+
+	/* Memory reclaim waits on these workers; keep one always available. */
+	wq = alloc_workqueue("memcomp", WQ_UNBOUND | WQ_HIGHPRI |
+			     WQ_MEM_RECLAIM, nr);
+	if (!wq)
+		return false;
+
+	for (i = 0; i < nr; i++) {
+		struct memcomp_async *async;
+		struct crypto_comp *tfm;
+
+		async = kzalloc(sizeof(*async), GFP_KERNEL);
+		if (!async)
+			break;
+		tfm = crypto_alloc_comp(compressor, 0, CRYPTO_NOLOAD);
+		if (IS_ERR(tfm)) {
+			kfree(async);
+			break;
+		}
+		init_completion(&async->done);
+		INIT_WORK(&async->work, memcomp_async_work);
+		async->id = i;
+		async->tfm = tfm;
+		async->soft = true;
+		for (j = 0; j < MEMCOMP_ASYNC_PAGES; j++) {
+			struct memcomp_async_req *r = &async->reqs[j];
+
+			r->async = async;
+			/* The codec may return more than the source length. */
+			r->buf = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
+					 GFP_KERNEL);
+			if (!r->buf)
+				break;
+		}
+		if (j < MEMCOMP_ASYNC_PAGES) {
+			memcomp_async_free_batch(async);
+			break;
+		}
+		pool->batches[i] = async;
+		__set_bit(i, &pool->free);
+	}
+	if (!i) {
+		destroy_workqueue(wq);
+		return false;
+	}
+	pool->nr = i;
+	pool->wq = wq;
+	/* Pairs with the acquire in memcomp_async_get(). */
+	smp_store_release(&pool->soft, true);
+	pr_info("async compression through software workers, %u foreground batches\n",
+		i);
+	return true;
+}
+
+static void memcomp_async_init(struct memcomp_async_pool *pool,
+			       const char *compressor)
+{
+	lockdep_assert_held(&memcomp_select_lock);
+	if (pool->tfm || pool->soft)
+		return;
+	/*
+	 * A hardware engine compresses without a CPU and is tried first.  No
+	 * async form of the chosen algorithm is registered on SoCs without
+	 * one, so the software workers are the fallback, not the default.
+	 */
+	if (memcomp_async_init_hw(pool, compressor))
+		return;
+	memcomp_async_init_soft(pool, compressor);
 }
 
 static void memcomp_destroy_comp_ctxs(void)
