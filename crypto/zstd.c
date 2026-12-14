@@ -26,7 +26,13 @@ struct zstd_ctx {
 
 static zstd_parameters zstd_params(void)
 {
-	return zstd_get_params(ZSTD_DEF_LEVEL, 0);
+	/*
+	 * Crypto compression here is used on pages (zram and memcomp), so size
+	 * the window for that instead of the 2 MiB default zstd picks for an
+	 * unknown input.  A page-sized input compresses the same, and the
+	 * per-context workspace drops from about 1.25 MiB to about 150 KiB.
+	 */
+	return zstd_get_params(ZSTD_DEF_LEVEL, PAGE_SIZE * 2);
 }
 
 static int zstd_comp_init(struct zstd_ctx *ctx)
