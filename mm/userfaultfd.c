@@ -1179,7 +1179,8 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
 		 * cache, or during the tiny synchronization window between swap cache and
 		 * swap_map, but it will be gone very quickly, worst result is retry jitters.
 		 */
-		if (READ_ONCE(si->swap_map[swp_offset(entry)]) & SWAP_HAS_CACHE) {
+		if (si &&
+		    (READ_ONCE(si->swap_map[swp_offset(entry)]) & SWAP_HAS_CACHE)) {
 			double_pt_unlock(dst_ptl, src_ptl);
 			return -EAGAIN;
 		}
@@ -1419,7 +1420,7 @@ retry:
 			int resident;
 
 			if (!pte_swp_exclusive(orig_src_pte)) {
-				err = -EBUSY;
+				ret = -EBUSY;
 				goto out;
 			}
 			/*
@@ -1437,9 +1438,10 @@ retry:
 			 */
 			/* Zero is a pure value: MOVE keeps its logical owner count. */
 			if (!swp_offset(entry)) {
-				err = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
+				ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
 						    dst_pte, src_pte, orig_dst_pte,
-						    orig_src_pte, dst_ptl, src_ptl, NULL);
+						    orig_src_pte, dst_ptl, src_ptl,
+						    NULL, NULL, entry);
 				goto out;
 			}
 			if (!memcomp_token_checked ||
@@ -1453,7 +1455,7 @@ retry:
 				resident = memcomp_entry_resident_get(swp_offset(entry),
 								      &memcomp_checked_ref);
 				if (resident < 0) {
-					err = resident;
+					ret = resident;
 					goto out;
 				}
 				if (resident) {
@@ -1465,25 +1467,26 @@ retry:
 						.orig_pte = orig_src_pte,
 					};
 
-					err = memcomp_restore_resident(&vmf,
+					ret = memcomp_restore_resident(&vmf,
 								       &memcomp_checked_ref);
 					memcomp_token_checked = false;
-					if (!err)
+					if (!ret)
 						goto retry;
 					goto out;
 				}
 				if (!memcomp_checked_ref.slot) {
 					/* Do not move a stale token without a stable entry. */
-					err = -EAGAIN;
+					ret = -EAGAIN;
 					goto out;
 				}
 				memcomp_checked_entry = entry;
 				memcomp_token_checked = true;
 				goto retry;
 			}
-			err = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
+			ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
 					    dst_pte, src_pte, orig_dst_pte,
-					    orig_src_pte, dst_ptl, src_ptl, NULL);
+					    orig_src_pte, dst_ptl, src_ptl,
+					    NULL, NULL, entry);
 			goto out;
 		}
 		if (non_swap_entry(entry)) {

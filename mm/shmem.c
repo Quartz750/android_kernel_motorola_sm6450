@@ -2083,7 +2083,8 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		}
 
 		error = shmem_add_to_page_cache(folio, mapping, index,
-						swp_to_radix_entry(swap), gfp);
+						swp_to_radix_entry(swap), gfp,
+						charge_mm);
 		if (error)
 			goto mc_folio;
 

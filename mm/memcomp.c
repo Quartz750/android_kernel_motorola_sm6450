@@ -3886,6 +3886,7 @@ static int memcomp_read_swapped_page(swp_entry_t swap, bool packed,
 				     void *dst, gfp_t gfp)
 {
 	struct folio *folio;
+	struct page *page;
 	bool allocated;
 	void *src;
 	int ret;
@@ -3901,10 +3902,10 @@ static int memcomp_read_swapped_page(swp_entry_t swap, bool packed,
 	 * writeback does; read_swap_cache_async() would hand a NULL vma to
 	 * get_vma_policy(), which dereferences it on NUMA.
 	 */
-	folio = __read_swap_cache_async(swap, gfp, get_task_policy(current),
-					NO_INTERLEAVE_INDEX, &allocated, false);
-	if (!folio)
+	page = __read_swap_cache_async(swap, gfp, NULL, 0, &allocated);
+	if (!page)
 		return -ENOMEM;
+	folio = page_folio(page);
 	if (allocated)
 		swap_read_folio_memcomp(folio, NULL);
 
@@ -5337,22 +5338,33 @@ static int memcomp_start(void)
 	INIT_DELAYED_WORK(&memcomp_writeback_drain_work,
 			  memcomp_writeback_drain_worker);
 #endif
-	memcomp_meta_shrinker = shrinker_alloc(0, "memcomp-meta");
-	if (!memcomp_meta_shrinker)
+	memcomp_meta_shrinker = kzalloc(sizeof(*memcomp_meta_shrinker),
+					GFP_KERNEL);
+	if (!memcomp_meta_shrinker) {
 		pr_warn("metadata shrinker allocation failed; pressure reclaim unavailable\n");
-	memcomp_shrinker = shrinker_alloc(SHRINKER_NONSLAB |
-					SHRINKER_NUMA_AWARE, "memcomp");
+	} else {
+		memcomp_meta_shrinker->count_objects = mc16_meta_shrinker_count;
+		memcomp_meta_shrinker->scan_objects = mc16_meta_shrinker_scan;
+		memcomp_meta_shrinker->seeks = DEFAULT_SEEKS;
+		if (register_shrinker(memcomp_meta_shrinker, "memcomp-meta")) {
+			kfree(memcomp_meta_shrinker);
+			memcomp_meta_shrinker = NULL;
+		}
+	}
+	memcomp_shrinker = kzalloc(sizeof(*memcomp_shrinker), GFP_KERNEL);
 	if (!memcomp_shrinker) {
 		ret = -ENOMEM;
 		goto err_pools;
 	}
 	memcomp_shrinker->count_objects = memcomp_shrinker_count;
 	memcomp_shrinker->scan_objects = memcomp_shrinker_scan;
-	shrinker_register(memcomp_shrinker);
-	if (memcomp_meta_shrinker) {
-		memcomp_meta_shrinker->count_objects = mc16_meta_shrinker_count;
-		memcomp_meta_shrinker->scan_objects = mc16_meta_shrinker_scan;
-		shrinker_register(memcomp_meta_shrinker);
+	memcomp_shrinker->seeks = DEFAULT_SEEKS;
+	memcomp_shrinker->flags = SHRINKER_NONSLAB | SHRINKER_NUMA_AWARE;
+	if (register_shrinker(memcomp_shrinker, "memcomp")) {
+		kfree(memcomp_shrinker);
+		memcomp_shrinker = NULL;
+		ret = -ENOMEM;
+		goto err_pools;
 	}
 	memcomp_async_init(&memcomp_async_pool, memcomp_compressor);
 	/* Make every initialized resource visible before enabling callers. */
@@ -5362,8 +5374,11 @@ static int memcomp_start(void)
 	return 0;
 
 err_pools:
-	shrinker_free(memcomp_meta_shrinker);
-	memcomp_meta_shrinker = NULL;
+	if (memcomp_meta_shrinker) {
+		unregister_shrinker(memcomp_meta_shrinker);
+		kfree(memcomp_meta_shrinker);
+		memcomp_meta_shrinker = NULL;
+	}
 	memcomp_destroy_pools();
 err_decomp:
 	memcomp_destroy_decomp_ctxs();
