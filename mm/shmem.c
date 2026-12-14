@@ -788,7 +788,12 @@ static int shmem_add_to_page_cache(struct folio *folio,
 	folio->mapping = mapping;
 	folio->index = index;
 
-	if (!folio_test_swapcache(folio)) {
+	/*
+	 * memcomp charges a refaulted shmem folio to the cgroup that owned the
+	 * compressed page before loading it, so it arrives here already
+	 * accounted for and not in the swap cache.
+	 */
+	if (!folio_test_swapcache(folio) && !folio_memcg(folio)) {
 		error = mem_cgroup_charge(folio, charge_mm, gfp);
 		if (error) {
 			if (folio_test_pmd_mappable(folio)) {
